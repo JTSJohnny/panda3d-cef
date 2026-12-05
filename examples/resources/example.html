@@ -1,11 +1,27 @@
 <!DOCTYPE html>
 <html>
     <head>
-        <style type="text/css">
-            body,html { font-family: Arial; font-size: 11pt; }
+        <meta charset="utf-8">
+        <style>
+            body, html { font-family: Arial; font-size: 11pt; }
+            button { padding: 8px 12px; }
+            #python-result { margin-top: 12px; font-weight: bold; }
         </style>
     </head>
     <body>
-        <h1>PandaChromium example</h1>
+        <h1>PandaChromium Python bridge example</h1>
+        <button onclick="sendToPython()">Send message to Python</button>
+        <div id="python-result"></div>
+        <script>
+            function sendToPython() {
+                if (window.pythonBridge) {
+                    window.pythonBridge.send_message("Hello from JavaScript!");
+                }
+            }
+
+            function fromPython(message) {
+                document.getElementById("python-result").textContent = message;
+            }
+        </script>
     </body>
 </html>

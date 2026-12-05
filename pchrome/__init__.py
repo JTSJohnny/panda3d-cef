@@ -55,13 +55,12 @@ class PandaChromiumManager(object):
         Initializes PandaChrome and CEFPython
         """
 
-        # Retrieve logging level
         notify_level = config.GetString('notify-level', 'info')
         custom_level = config.GetString('cefpython-level', 'info')
         log_level = notify_level
         if custom_level != notify_level:
             log_level = custom_level
-        
+
         cef_levels = {
             'info': cefpython.LOGSEVERITY_INFO,
             'warning': cefpython.LOGSEVERITY_WARNING,
@@ -73,24 +72,21 @@ class PandaChromiumManager(object):
             log_level = 'info'
         log_level = cef_levels[log_level]
 
-        # Attempt to build settings from prc
         prc_settings = {
             'log_severity': log_level,
             'release_dcheck_enabled': config.GetBool('cefpython-release-dcheck-enabled', False),
             'locales_dir_path': cefpython.GetModuleDirectory()+"/locales",
             'resources_dir_path': cefpython.GetModuleDirectory(),
-            'browser_subprocess_path': '%s/%s' % (cefpython.GetModuleDirectory(), 'subprocess')    
+            'browser_subprocess_path': '%s/%s' % (cefpython.GetModuleDirectory(), 'subprocess')
         }
-        
-        # update with supplied settings if present
+
         if settings is not None:
             prc_settings.update(settings)
 
         cefpython.g_debug = config.GetBool('cefpython-gdebug', False)
-        cefpython.Initialize(settings)
+        cefpython.Initialize(prc_settings)
 
-        #Initialize looping task
-        taskMgr.add(self._perform_cef_loop, 'CefPythonMessageLoop')
+        self._loop_task = taskMgr.add(self._perform_cef_loop, 'CefPythonMessageLoop')
 
     def _perform_cef_loop(self, task):
         cefpython.MessageLoopWork()
@@ -98,14 +94,13 @@ class PandaChromiumManager(object):
 
     def shutdown(self):
         """
-        Shuts down PandaChrome and CEFPython. 
+        Shuts down PandaChrome and CEFPython.
         Should be called on application shutdown.
         """
-        # Remove the task
         if self._loop_task:
             taskMgr.remove(self._loop_task)
+            self._loop_task = None
 
-        # Stop CEFPython
         cefpython.Shutdown()
 
 class CEFClientException(Exception):
@@ -139,7 +134,7 @@ class CEFClientHandler(object):
             raise CEFClientException("Unknown elemenet_type: %s" % element_type)
 
     def GetViewRect(self, browser, rect_out):
-        width  = self.texture.getXSize()
+        width = self.texture.getXSize()
         height = self.texture.getYSize()
         rect_out.extend([0, 0, width, height])
         return True
@@ -160,13 +155,13 @@ class ChromiumTexture(Texture):
     """
     notify = DirectNotify().newCategory('ChromiumTexture')
 
-    def __init__(self, name=None, window_handle=None, browser_settings=None, navigation_url=None):
-        
+    def __init__(self, name=None, window_handle=None, browser_settings=None, navigation_url=None,
+                 python_objects=None):
+
         if name is None:
             name = self.__class__.__name__
         self._browser = None
-        
-        # Setup Texture
+
         Texture.__init__(self, name)
 
         size_width = config.GetInt('pchromium-texture-width', 1024)
@@ -177,19 +172,47 @@ class ChromiumTexture(Texture):
         self.set_component_type(Texture.TUnsignedByte)
         self.set_format(Texture.FRgba4)
 
-        # No window info was provided. Grab the window handler from showbase
         if window_handle is None:
             window_handle = base.win.getWindowHandle().getIntHandle()
         window_info = cefpython.WindowInfo()
         window_info.SetAsOffscreen(window_handle)
         window_info.SetTransparentPainting(True)
 
-        # Initialize browser
-        self._browser = cefpython.CreateBrowserSync(window_info, browser_settings, navigateUrl=navigation_url)
+        self._browser = cefpython.CreateBrowserSync(window_info, browser_settings,
+                                                    navigateUrl=navigation_url)
         self._handler = CEFClientHandler(self._browser, self)
         self._browser.SendFocusEvent(True)
         self._browser.SetClientHandler(self._handler)
+
+        self.bindings = {}
+        if python_objects:
+            self.bind(python_objects)
+
         self._browser.WasResized()
+
+    def bind(self, objects):
+        """Bind Python objects under names that JavaScript can access."""
+        if hasattr(objects, 'items'):
+            objects = objects.items()
+        else:
+            objects = ((obj.__class__.__name__, obj) for obj in objects)
+
+        for name, obj in objects:
+            if not isinstance(name, str):
+                raise TypeError("Python binding names must be strings")
+            self.bindings[name] = obj
+
+        bindings = cefpython.JavascriptBindings(bindToFrames=False,
+                                                bindToPopups=True)
+        for name, obj in self.bindings.items():
+            bindings.SetObject(name, obj)
+        self._browser.SetJavascriptBindings(bindings)
+
+    def execute_javascript(self, code):
+        """Execute JavaScript in the browser's main frame."""
+        frame = self._browser.GetMainFrame()
+        if frame:
+            frame.ExecuteJavascript(code)
 
     @property
     def browser(self):
@@ -200,28 +223,22 @@ class ChromiumTexture(Texture):
         return self._handler
 
     def set_x_size(self, width):
-        """
-        Custom X Size handler that also resizes the browser
-        """
         Texture.set_x_size(self, width)
         if self._browser:
             self._browser.WasResized()
 
     def set_y_size(self, height):
-        """
-        Custom Y Size handler that also resizes the browser
-        """
         Texture.set_y_size(self, height)
         if self._browser:
             self._browser.WasResized()
 
     @classmethod
-    def load_from_file(cls, path, window_handle=None, browser_settings=None):
-        """
-        Loads a HTML file into the texture from the VirtualFileSystem
-        """
+    def load_from_file(cls, path, window_handle=None, browser_settings=None,
+                       python_objects=None):
         uri = create_uri_from_file(path)
-        return cls(navigation_url=uri, window_handle=window_handle, browser_settings=browser_settings)
+        return cls(navigation_url=uri, window_handle=window_handle,
+                   browser_settings=browser_settings,
+                   python_objects=python_objects)
 
 class ChromiumNode(NodePath):
     """
@@ -229,19 +246,32 @@ class ChromiumNode(NodePath):
     """
     notify = DirectNotify().newCategory('ChromiumNode')
 
-    def __init__(self, name=None, navigation_url=None, browser_settings=None):
+    def __init__(self, name=None, navigation_url=None, browser_settings=None,
+                 python_objects=None):
 
         if name is None:
             name = self.__class__.__name__
         NodePath.__init__(self, name)
 
-        self._chrome_texture = ChromiumTexture('%s-ChromiumBrowserTexture' % name, navigation_url=navigation_url, browser_settings=browser_settings)
+        self._chrome_texture = ChromiumTexture(
+            '%s-ChromiumBrowserTexture' % name,
+            navigation_url=navigation_url,
+            browser_settings=browser_settings,
+            python_objects=python_objects)
 
         card_maker = CardMaker('chromebrowser2d')
         card_maker.set_frame(-0.75, 0.75, -0.75, 0.75)
-        self._card = self.attach_new_node(card_maker.generate())        
+        self._card = self.attach_new_node(card_maker.generate())
         self._card.set_texture(self._chrome_texture)
-        
+
+    def bind(self, objects):
+        """Bind Python objects for JavaScript access."""
+        self._chrome_texture.bind(objects)
+
+    def execute_javascript(self, code):
+        """Execute JavaScript in the browser."""
+        self._chrome_texture.execute_javascript(code)
+
     @property
     def chrome_texture(self):
         return self._chrome_texture
@@ -251,9 +281,13 @@ class ChromiumNode(NodePath):
         return self._card
 
     @classmethod
-    def load_from_file(cls, path, name=None, browser_settings=None):
-        """
-        Loads a HTML file into the texture used by the ChromiumNode
-        """
+    def load_from_file(cls, path, name=None, browser_settings=None,
+                       python_objects=None):
         uri = create_uri_from_file(path)
-        return cls(name=name, navigation_url=uri, browser_settings=browser_settings)
+        return cls(name=name, navigation_url=uri,
+                   browser_settings=browser_settings,
+                   python_objects=python_objects)
+
+
+# JavaScript -> Python calls use CEFPython object bindings.
+# Python -> JavaScript calls use ChromiumNode.execute_javascript().
